@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.forge-test-data/
+.forge-api-test-data/
+.forge-http-test-data/
+node_modules/
+dist/
+forge-data/
