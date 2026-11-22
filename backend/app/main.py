@@ -19,13 +19,22 @@ from app.db import get_db
 from app.git import initialize_repo, list_tree, repo_path, run_git, validate_revision
 from app.models import AuditLog, PersonalAccessToken, PullRequest, PullRequestComment, PullRequestReview, Repository, User, now_utc
 from app.schemas import Login, PasswordChange, ProfileUpdate, PullRequestCommentCreate, PullRequestCreate, PullRequestReviewCreate, RepoCreate, RepoOut, TokenCreate, UserCreate, UserOut
+from app.rate_limit import LoginRateLimiter
 from app.security import check_password, current_user, hash_password, issue_token, optional_user
+from app import core_registry
+
+
+login_limiter = LoginRateLimiter()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     Path(settings.forge_data_dir).mkdir(parents=True, exist_ok=True)
-    yield
+    registration = asyncio.create_task(core_registry.heartbeat())
+    try:
+        yield
+    finally:
+        core_registry.stop_heartbeat(registration)
 
 
 app = FastAPI(title="Forge", version="0.1.0", description="Self-hosted developer platform", lifespan=lifespan)
@@ -62,7 +71,7 @@ def setup_status(db: Session = Depends(get_db)):
 
 @app.post("/api/v1/setup")
 def setup(payload: UserCreate, x_forge_setup_secret: str | None = Header(default=None), db: Session = Depends(get_db)):
-    if x_forge_setup_secret is None or not hmac.compare_digest(x_forge_setup_secret, settings.forge_setup_secret):
+    if x_forge_setup_secret is None or not hmac.compare_digest(x_forge_setup_secret, settings.forge_setup_secret.get_secret_value()):
         raise HTTPException(403, "Invalid setup secret")
     if db.scalar(select(User.id).limit(1)) is not None:
         raise HTTPException(409, "Initial setup is already complete")
@@ -75,7 +84,7 @@ def setup(payload: UserCreate, x_forge_setup_secret: str | None = Header(default
         db.rollback()
         raise HTTPException(409, "Username or email already exists") from exc
     db.refresh(user)
-    return {"access_token": issue_token(user.id), "token_type": "bearer", "user": user_view(user)}
+    return {"access_token": issue_token(user.id, user.auth_version), "token_type": "bearer", "user": user_view(user)}
 
 
 @app.post("/api/v1/auth/register", status_code=201)
@@ -90,15 +99,20 @@ def register(payload: UserCreate, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(409, "Username or email already exists") from exc
     db.refresh(user)
-    return {"access_token": issue_token(user.id), "token_type": "bearer", "user": user_view(user)}
+    return {"access_token": issue_token(user.id, user.auth_version), "token_type": "bearer", "user": user_view(user)}
 
 
 @app.post("/api/v1/auth/login")
-def login(payload: Login, db: Session = Depends(get_db)):
+def login(payload: Login, request: Request, db: Session = Depends(get_db)):
+    client = request.client.host if request.client else "unknown"
+    if login_limiter.is_limited(client):
+        raise HTTPException(429, "Too many sign-in attempts. Try again in 15 minutes.", headers={"Retry-After": "900"})
     user = db.scalar(select(User).where(User.username == payload.username.lower()))
     if not user or not check_password(payload.password, user.password_hash):
+        login_limiter.record_failure(client)
         raise HTTPException(401, "Invalid username or password")
-    return {"access_token": issue_token(user.id), "token_type": "bearer", "user": user_view(user)}
+    login_limiter.clear(client)
+    return {"access_token": issue_token(user.id, user.auth_version), "token_type": "bearer", "user": user_view(user)}
 
 
 @app.get("/api/v1/auth/tokens")
@@ -190,6 +204,7 @@ def change_password(payload: PasswordChange, user: User = Depends(current_user),
     if not check_password(payload.current_password, user.password_hash):
         raise HTTPException(403, "Current password is incorrect")
     user.password_hash = hash_password(payload.new_password)
+    user.auth_version += 1
     db.add(AuditLog(actor_id=user.id, action="user.password_changed", target=user.username))
     db.commit()
     return Response(status_code=204)

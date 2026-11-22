@@ -5,19 +5,13 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-forge}
       POSTGRES_USER: ${POSTGRES_USER:-forge}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    volumes: [postgres-data:/var/lib/postgresql/data]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./backups:/backups
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-forge} -d ${POSTGRES_DB:-forge}"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    restart: unless-stopped
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes: [redis-data:/data]
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -26,28 +20,80 @@ services:
     build: ./backend
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       FORGE_DATA_DIR: /data
       FORGE_SETUP_SECRET: ${FORGE_SETUP_SECRET:?Set FORGE_SETUP_SECRET in .env}
       FORGE_TOKEN_SECRET: ${FORGE_TOKEN_SECRET:?Set FORGE_TOKEN_SECRET in .env}
       FORGE_REGISTRATION_ENABLED: ${FORGE_REGISTRATION_ENABLED:-false}
       FORGE_CORS_ORIGINS: ${FORGE_CORS_ORIGINS:-http://localhost:5173,http://localhost:8080}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
     volumes: [forge-data:/data]
     depends_on:
       postgres: {condition: service_healthy}
-      redis: {condition: service_healthy}
+      forge-data-permissions: {condition: service_completed_successfully}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live')"]
       interval: 10s
       timeout: 3s
       retries: 10
     restart: unless-stopped
+  forge-data-permissions:
+    build: ./backend
+    user: "0:0"
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        if [ ! -f /data/.orion-owner-10001 ] || [ "$(stat -c %u /data/.orion-owner-10001)" != "10001" ]; then
+          chown -R 10001:10001 /data
+          touch /data/.orion-owner-10001
+          chown 10001:10001 /data/.orion-owner-10001
+        fi
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    volumes: [forge-data:/data]
+    restart: "no"
+  forge-maintenance:
+    build: ./backend
+    profiles: [maintenance]
+    entrypoint: ["python", "-m", "app.backup_repo"]
+    read_only: true
+    user: "0:0"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    volumes:
+      - forge-data:/data:ro
+      - ./backups:/backups
   web:
     build: ./frontend
-    depends_on: [api]
-    ports: ["8080:80"]
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     restart: unless-stopped
 volumes:
   postgres-data:
+  # Retained to protect any historical Redis volume from accidental volume cleanup.
   redis-data:
   forge-data:

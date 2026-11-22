@@ -1,0 +1,27 @@
+services:
+  api:
+    command:
+      - sh
+      - -ec
+      - alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=172.30.250.2
+    environment:
+      FORGE_CORS_ORIGINS: https://${FORGE_DOMAIN:?Set FORGE_DOMAIN in .env}
+    networks:
+      default: {}
+      internet-edge:
+        ipv4_address: 172.30.250.5
+        aliases:
+          - forge-api
+  web:
+    ports: !reset []
+    networks:
+      default: {}
+      internet-edge:
+        ipv4_address: 172.30.250.6
+        aliases:
+          - forge-web
+networks:
+  default: {}
+  internet-edge:
+    name: orion-edge
+    external: true

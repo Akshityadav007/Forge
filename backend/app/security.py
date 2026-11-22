@@ -29,9 +29,9 @@ def check_password(password: str, encoded: str) -> bool:
         return False
 
 
-def issue_token(user_id: int) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "exp": int(time.time()) + settings.token_ttl_hours * 3600}).encode()).decode().rstrip("=")
-    signature = hmac.new(settings.forge_token_secret.encode(), payload.encode(), hashlib.sha256).digest()
+def issue_token(user_id: int, auth_version: int = 0) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"sub": user_id, "ver": auth_version, "exp": int(time.time()) + settings.token_ttl_hours * 3600}).encode()).decode().rstrip("=")
+    signature = hmac.new(settings.forge_token_secret.get_secret_value().encode(), payload.encode(), hashlib.sha256).digest()
     return payload + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
 
 
@@ -54,13 +54,16 @@ def optional_user(credentials: HTTPAuthorizationCredentials | None = Depends(bea
 def decode_user(token: str, db: Session) -> User | None:
     try:
         payload, supplied = token.split(".", 1)
-        expected = hmac.new(settings.forge_token_secret.encode(), payload.encode(), hashlib.sha256).digest()
+        expected = hmac.new(settings.forge_token_secret.get_secret_value().encode(), payload.encode(), hashlib.sha256).digest()
         if not hmac.compare_digest(expected, base64.urlsafe_b64decode(supplied + "=" * (-len(supplied) % 4))):
             return None
         data = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
         if data["exp"] < time.time():
             return None
-        return db.scalar(select(User).where(User.id == int(data["sub"])))
+        user = db.scalar(select(User).where(User.id == int(data["sub"])))
+        if user is None or data.get("ver", 0) != getattr(user, "auth_version", 0):
+            return None
+        return user
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
 

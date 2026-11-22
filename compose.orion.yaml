@@ -1,0 +1,16 @@
+# Opt-in cross-project connectivity. Create once with:
+# docker network create orion-backbone
+services:
+  api:
+    environment:
+      ORION_CORE_URL: ${ORION_CORE_URL:-http://orion-core:8000}
+      ORION_SERVICE_TOKEN: ${ORION_SERVICE_TOKEN:-}
+    networks:
+      default: {}
+      orion-backbone:
+        aliases: [forge-api]
+
+networks:
+  orion-backbone:
+    external: true
+    name: orion-backbone
